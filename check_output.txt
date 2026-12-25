@@ -1,0 +1,7 @@
+Verified 8 compressed datasets, 14 operating points, 280 single-defect cases, 101 distributed ensembles.
+Max |R+T-1|=9.272e-08, max |S21-S12|=1.987e-13, 1D RGF selftest=(1.67e-15, 1.45e-15).
+Fano peaks: W1=0.9833, VH-zz-large=0.9993, VH-zz-small=0.0076.
+Born radius slopes: {'W1': 2.0821, 'VH-zz-large': 2.1196, 'VH-zz-small': 2.1239, 'VH-bd-small': 1.8158}; ng gauss_edge alphas: {'W1': 3.1148, 'VH-zz-large': 3.013, 'VH-bd-small': 2.9363}.
+Mesh convergence (Nx=14,18,22), legacy solve.py audit, Suite 8 tapered/speck/dip checks: OK.
+LEAK_HITS=0 PYC_COUNT=0
+{"born_radius_slopes": {"VH-bd-small": 1.8158, "VH-zz-large": 2.1196, "VH-zz-small": 2.1239, "W1": 2.0821}, "data_files_verified": 8, "dilute_plug_zzs_ng358_emp_over_poisson": 1.0117, "distributed_ensembles": 101, "fano_peaks": {"VH-zz-large": 0.999314, "VH-zz-small": 0.007619, "W1": 0.983279}, "leak_hits": 0, "max_flux_err": 9.272e-08, "max_reciprocity_err": 1.987e-13, "ng_gauss_edge_alphas": {"VH-bd-small": 2.9363, "VH-zz-large": 3.013, "W1": 3.1148}, "operating_points": 14, "problem": "PC-014783", "pyc_count": 0, "rgf_1d_selftest_flux_err": 1.67e-15, "rgf_1d_selftest_rec_err": 1.45e-15, "single_defect_cases": 280, "status": "PASS", "tapered_w1_ng358_ell050_to_400_drop": 23244.6}
