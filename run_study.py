@@ -162,7 +162,7 @@ def build_core_disordered(holes_base, Ly, L, Nx, Ny, kind, param, rng, core_half
     yc = Ly / 2.0
     L_tot = L + 2
     all_holes = []
-    all_rough = [] if kind in ("gauss_edge", "exp_edge") else None
+    all_rough = [] if kind in ("gauss_edge", "exp_edge", "gauss_edge_stat", "exp_edge_stat") else None
     ell = param.get("ell", 0.06)
     sigma = param.get("sigma", 0.005)
     p_def = param.get("p", 0.02)
@@ -201,16 +201,24 @@ def build_core_disordered(holes_base, Ly, L, Nx, Ny, kind, param, rng, core_half
                     if h_i == nearest_ih and rng.random() < p_def:
                         n_plugged += 1
                         r = max(0.01, hr + rng.normal(scale=sigma))
-                elif kind in ("gauss_edge", "exp_edge"):
+                elif kind in ("gauss_edge", "exp_edge", "gauss_edge_stat", "exp_edge_stat"):
                     M = 64
                     u = rng.normal(size=M)
                     mq = np.fft.fftfreq(M, d=1.0 / M) / hr  # wavenumber in 1/a
-                    if kind == "gauss_edge":
+                    if kind.startswith("gauss_edge"):
                         filt = np.exp(-0.25 * (ell * mq) ** 2)
                     else:
                         filt = 1.0 / np.sqrt(1.0 + (ell * mq) ** 2)
-                    dr_arr = np.fft.ifft(np.fft.fft(u) * filt).real
-                    dr_arr *= sigma / max(1e-15, np.std(dr_arr))
+                    if kind.endswith("_stat"):
+                        # Stationary periodic Gaussian process retaining m=0; analytical ensemble RMS=sigma.
+                        filt = filt * (sigma / math.sqrt(float(np.mean(filt ** 2))))
+                        dr_arr = np.fft.ifft(np.fft.fft(u) * filt).real
+                    else:
+                        # Zero-mean per-hole contour roughness: mean(dr)=0 and exact RMS(dr)=sigma on every hole.
+                        filt[0] = 0.0
+                        dr_arr = np.fft.ifft(np.fft.fft(u) * filt).real
+                        dr_arr -= np.mean(dr_arr)
+                        dr_arr *= sigma / max(1e-15, np.std(dr_arr))
             all_holes.append((cx, cy, r))
             if all_rough is not None:
                 all_rough.append(dr_arr)
@@ -268,7 +276,8 @@ def run_lead_ensembles(lead, ng_key, tasks):
         mL=lead["mL"], mR=lead["mR"], iL=lead["iL"], iR=lead["iR"],
     )
     results = {}
-    with mp.get_context("fork").Pool(8) as pool:
+    n_workers = int(os.environ.get("PC_NWORKERS", "8"))
+    with mp.get_context("fork").Pool(n_workers) as pool:
         for (tag, kind, param, L, n_rep) in tasks:
             t0 = time.time()
             rows = pool.map(_worker, [(j, kind, param, L, tag) for j in range(n_rep)])

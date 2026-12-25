@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Negative tamper-detection tests for verify.py (pure stdlib, >= 8 cases)."""
+"""Negative tamper-detection tests for verify.py (pure stdlib, 13 cases)."""
 import gzip
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -119,6 +120,48 @@ def main():
         with open(p, "a", encoding="utf-8") as f:
             f.write("\n/" + "pscr" + "atch/synthetic_leak_test\n")
     test_case("8_leak_scanner_detection", m8, "leak pattern hit")
+
+    # 9. Collapse all 24 gauss_edge_0.50 realizations to a single value (with consistent summary)
+    def collapse_roughness(j):
+        ens = j["matched_438"]["VH-zz-small"]["gauss_edge_0.50"]
+        s0 = dict(ens["samples"][0])
+        ens["samples"] = [dict(s0, j=k) for k in range(ens["n_rep"])]
+        L = ens["L"]
+        inv = -math.log(max(1e-15, s0["T"])) / L
+        ens["inv_lB_mean"] = inv
+        ens["inv_lB_sem"] = 0.0
+        ens["lB_a"] = 1.0 / inv
+        ens["R_over_L_mean"] = s0["R"] / L
+        ens["R_over_L_sem"] = 0.0
+        ens["leak_over_L_mean"] = s0["leak"] / L
+        ens["max_abs_flux_err"] = abs(s0["flux_err"])
+    def m9(d):
+        mutate_gz(d, "suite3_distributed_disorder.json.gz", collapse_roughness)
+    test_case("9_roughness_collapsed_realizations", m9, "collapsed roughness realizations")
+
+    # 10. Inject nonzero angular mean into Suite 9 zero_mean profile audit
+    def m10(d):
+        mutate_gz(d, "suite9_roughness_controls.json.gz",
+                  lambda j: j["profile_audit"]["zero_mean"]["gauss_edge_s0.008_r0.09_ell0.50"].__setitem__("max_abs_mean", 0.01))
+    test_case("10_roughness_nonzero_mean", m10, "max_abs_mean too large")
+
+    # 11. Inject inflated RMS (0.033a, matching the old bug) into Suite 9 audit
+    def m11(d):
+        mutate_gz(d, "suite9_roughness_controls.json.gz",
+                  lambda j: j["profile_audit"]["zero_mean"]["gauss_edge_s0.008_r0.09_ell0.25"].__setitem__("rms_max", 0.033))
+    test_case("11_roughness_rms_drift", m11, "RMS drift")
+
+    # 12. Alter stationary control inv_lB_mean in Suite 9
+    def m12(d):
+        mutate_gz(d, "suite9_roughness_controls.json.gz",
+                  lambda j: j["stationary_438"]["W1"]["gauss_edge_stat_0.06"].__setitem__("inv_lB_mean", 1.23e-4))
+    test_case("12_suite9_stat_recomputation_mismatch", m12, "inv_lB_mean")
+
+    # 13. Alter VH-zz-large hole radius to fake a larger minimum gap
+    def m13(d):
+        mutate_gz(d, "suite1_operating_points.json.gz",
+                  lambda j: j["waveguides"]["VH-zz-large"].__setitem__("r1", 0.17))
+    test_case("13_hole_gap_geometry_tamper", m13, "gap mismatch")
 
     n_pass = sum(cases)
     print(f"Tamper suite: {n_pass}/{len(cases)} detected.")

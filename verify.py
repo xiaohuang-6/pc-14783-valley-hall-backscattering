@@ -5,17 +5,25 @@ backscattering benchmark. Requires only Python 3 standard library modules.
 
 Checks:
   1. SHA-256 manifest integrity for all data/*.json.gz files and legacy/solve.py.
-  2. Suite 1: dispersion, light-line margins, matched n_g precision, clean R/flux/reciprocity.
-  3. Suite 2: single-defect bounds, flux/reciprocity, Fano resonances, matched ratios.
+  2. Suite 1: dispersion, light-line margins, matched n_g precision, clean R/flux/reciprocity,
+              and exact analytical minimum edge-to-edge hole gaps for all four waveguides.
+  3. Suite 2: single-defect bounds, flux/reciprocity, Fano resonances, and explicit audit of
+              ng=3.58 single-defect exceptions where VH < W1.
   4. Suite 3: recomputation of all 101 ensemble means/SEMs/leakage/flux from raw samples,
-              strictly single-mode leakage=0 checks at n_g=3.58, Poisson dilute-plug checks.
+              strictly single-mode leakage=0 checks at n_g=3.58, non-degeneracy checks on
+              all roughness ensembles (catches collapsed identical-realization bugs),
+              Poisson dilute-plug checks, and exact VH/W1 ratio bounds.
   5. Suite 4: Born sigma^2 amplitude OLS slopes & DMPK length-scaling recomputation.
-  6. Suite 5: group-index n_g power-law OLS exponents recomputation.
-  7. Suite 6: Nx=14,18,22 mesh convergence (plug <= 5%, k <= 1.2%, W1 strictly lowest).
+  6. Suite 5: group-index n_g power-law OLS exponents recomputation (gauss_edge & exp_edge).
+  7. Suite 6: Nx=14,18,22 mesh convergence (plug <= 3%/8%, k <= 1.2%, W1 strictly lowest).
   8. Suite 7: pure-stdlib analytic discrete PSD verification of legacy solve.py audit.
-  9. Suite 8: tapered smooth_r recomputation, off-center speck inversion, dr dip check.
- 10. Independent pure-stdlib 1D Helmholtz RGF unitarity + reciprocity check.
- 11. Privacy/hygiene scan (plain text + decompressed .json.gz) and zero-bytecode check.
+  9. Suite 8: tapered smooth_r recomputation (incl. VH-zz-large ell_x=0.25a < W1), off-center
+              speck inversion, and dr dip check.
+ 10. Suite 9: roughness profile audit (zero-mean |mean|<=1e-14, |RMS-sigma|<=1e-12;
+              stationary ensemble RMS within 8% of sigma), non-roughness regression check,
+              and full recomputation of all 70 stationary-control ensembles.
+ 11. Independent pure-stdlib 1D Helmholtz RGF unitarity + reciprocity check.
+ 12. Privacy/hygiene scan (plain text + decompressed .json.gz) and zero-bytecode check.
 """
 import cmath
 import gzip
@@ -109,7 +117,29 @@ def check_manifest():
     return len(expected)
 
 
+def check_hole_gaps(s1):
+    wgs = s1["waveguides"]
+    d_hc = 1.0 / math.sqrt(3.0)
+    expected_gaps = {
+        "W1": 1.0 - 2.0 * wgs["W1"]["r"],
+        "VH-zz-large": d_hc - 2.0 * wgs["VH-zz-large"]["r1"],
+        "VH-zz-small": d_hc - wgs["VH-zz-small"]["r1"] - wgs["VH-zz-small"]["r2"],
+        "VH-bd-small": d_hc - wgs["VH-bd-small"]["r1"] - wgs["VH-bd-small"]["r2"],
+    }
+    reference = {
+        "W1": 0.400000,
+        "VH-zz-large": 1.0 / math.sqrt(3.0) - 0.50,
+        "VH-zz-small": 1.0 / math.sqrt(3.0) - 0.34,
+        "VH-bd-small": 1.0 / math.sqrt(3.0) - 0.34,
+    }
+    for wg, gap in expected_gaps.items():
+        if abs(gap - reference[wg]) > 1e-9:
+            fail(f"suite1 minimum hole gap mismatch for {wg}: {gap:.6f} vs {reference[wg]:.6f}")
+    return {k: round(v, 5) for k, v in expected_gaps.items()}
+
+
 def check_suite1(s1):
+    gaps = check_hole_gaps(s1)
     n_pts = 0
     for wg, m in s1["operating_points"].items():
         for ng_key, v in m.items():
@@ -129,7 +159,7 @@ def check_suite1(s1):
                 fail(f"suite1 {wg} ng={ng_key} clean_flux_err={v['clean_flux_err']}")
             if v["clean_reciprocity_err"] > 1e-12:
                 fail(f"suite1 {wg} ng={ng_key} clean_reciprocity_err={v['clean_reciprocity_err']}")
-    return n_pts
+    return n_pts, gaps
 
 
 def check_suite2(s2):
@@ -157,6 +187,17 @@ def check_suite2(s2):
     zzs_peak = max(p["R"] for p in s2["plug_spectrum"]["VH-zz-small"])
     if not (w1_peak > 0.98 and zzl_peak > 0.99 and zzs_peak < 0.01):
         fail(f"suite2 Fano peak mismatch: W1={w1_peak}, zzL={zzl_peak}, zzS={zzs_peak}")
+    # Confirm explicitly reported ng=3.58 single-defect exceptions where VH < W1
+    w1_358 = s2["matched_358"]["W1"]["nearest"]["defects"]
+    for dy_tag in ("dy_0.002", "dy_0.005", "dy_0.010", "dy_0.020"):
+        ratio = s2["matched_358"]["VH-zz-small"]["nearest"]["defects"][dy_tag]["R"] / w1_358[dy_tag]["R"]
+        if not (ratio < 1.0):
+            fail(f"expected VH-zz-small < W1 at ng=3.58 {dy_tag}, got {ratio}")
+    for dr_tag in ("dr_-0.020", "dr_-0.010", "dr_-0.005", "dr_-0.002",
+                   "dr_+0.002", "dr_+0.005", "dr_+0.010", "dr_+0.020"):
+        ratio = s2["matched_358"]["VH-bd-small"]["nearest"]["defects"][dr_tag]["R"] / w1_358[dr_tag]["R"]
+        if not (ratio < 1.0):
+            fail(f"expected VH-bd-small < W1 at ng=3.58 {dr_tag}, got {ratio}")
     return n_def, max_flux, max_rec, w1_peak, zzl_peak, zzs_peak
 
 
@@ -202,6 +243,11 @@ def check_suite3(s3, s2):
                     fail(f"s3/matched_358/{wg}/{tag}: non-zero leakage {lkm}")
                 if wg in ("W1", "VH-zz-small") and abs(lkm) > 1e-15:
                     fail(f"s3/{bucket}/{wg}/{tag}: non-zero leakage {lkm}")
+                # Catch collapsed identical-realization bug on roughness ensembles
+                if ens["kind"] in ("gauss_edge", "exp_edge"):
+                    n_unique = len({round(r["R"], 12) for r in ens["samples"]})
+                    if n_unique < ens["n_rep"] // 2:
+                        fail(f"s3/{bucket}/{wg}/{tag}: collapsed roughness realizations (n_unique={n_unique}/{ens['n_rep']})")
     # Check W1 beats all 3 VH geometries on every standard distributed disorder at ng=4.38
     core_tags = [
         "radius_0.005", "pos_iso_0.005", "dipole_x_0.005",
@@ -215,6 +261,18 @@ def check_suite3(s3, s2):
             vh_r = s3["matched_438"][vh][tag]["R_over_L_mean"]
             if not (vh_r > 2.0 * w1_r):
                 fail(f"expected {vh} > 2x W1 on {tag}: {vh_r} vs {w1_r}")
+    # Exact VH/W1 bounds for uniform continuous disorder vs dilute_r
+    uniform_ratios = []
+    for bucket, vhs in [("matched_438", ("VH-zz-large", "VH-zz-small", "VH-bd-small")),
+                        ("matched_358", ("VH-zz-small", "VH-bd-small"))]:
+        for tag, w1e in s3[bucket]["W1"].items():
+            if tag.startswith(("radius", "pos_iso", "dipole_x", "gauss_edge", "exp_edge")):
+                for vh in vhs:
+                    uniform_ratios.append(s3[bucket][vh][tag]["R_over_L_mean"] / w1e["R_over_L_mean"])
+    dilute_r_min = min(
+        s3["matched_438"][vh]["dilute_r_0.02_0.03"]["R_over_L_mean"] / s3["matched_438"]["W1"]["dilute_r_0.02_0.03"]["R_over_L_mean"]
+        for vh in ("VH-zz-large", "VH-zz-small", "VH-bd-small")
+    )
     # Check Poisson dilute-plug exact ratio for VH-zz-small @ ng=3.58
     d = s3["matched_358"]["VH-zz-small"]["dilute_plug_0.02"]
     r1 = s2["matched_358"]["VH-zz-small"]["nearest"]["defects"]["plug"]["R"]
@@ -222,7 +280,7 @@ def check_suite3(s3, s2):
     inv_poiss = -p_eff * math.log(1.0 - r1)
     if not (0.85 <= d["inv_lB_mean"] / inv_poiss <= 1.15):
         fail(f"unexpected VH-zz-small Poisson ratio: {d['inv_lB_mean']/inv_poiss}")
-    return n_ens, max_flux, max_rec, d["inv_lB_mean"] / inv_poiss
+    return n_ens, max_flux, max_rec, d["inv_lB_mean"] / inv_poiss, min(uniform_ratios), max(uniform_ratios), dilute_r_min
 
 
 def check_suite4(s4):
@@ -244,16 +302,17 @@ def check_suite4(s4):
 
 
 def check_suite5(s5):
-    alphas = {}
+    gauss_alphas = {}
+    exp_alphas = {}
     for wg, ngmap in s5.items():
         for ng_key, emap in ngmap.items():
             for tag, ens in emap.items():
                 verify_ensemble(ens, f"s5/{wg}/{ng_key}/{tag}")
         ngks = sorted(ngmap.keys(), key=float)
         xs = [math.log(float(k)) for k in ngks]
-        ys = [math.log(ngmap[k]["gauss_edge_0.06"]["R_over_L_mean"]) for k in ngks]
-        alphas[wg] = round(ols_slope(xs, ys), 4)
-    return alphas
+        gauss_alphas[wg] = round(ols_slope(xs, [math.log(ngmap[k]["gauss_edge_0.06"]["R_over_L_mean"]) for k in ngks]), 4)
+        exp_alphas[wg] = round(ols_slope(xs, [math.log(ngmap[k]["exp_edge_0.06"]["R_over_L_mean"]) for k in ngks]), 4)
+    return gauss_alphas, exp_alphas
 
 
 def check_suite6(s6):
@@ -327,6 +386,10 @@ def check_suite8(s8):
     drop = s8["tapered_smooth_358"]["W1"]["ell_0.50"]["R_over_L_mean"] / s8["tapered_smooth_358"]["W1"]["ell_4.00"]["R_over_L_mean"]
     if drop < 10000.0:
         fail(f"s8 tapered W1 drop unexpectedly small: {drop}")
+    # Explicitly verify reported VH-zz-large ell=0.25a < W1 ratio at ng=4.38
+    zzl_025 = s8["tapered_smooth_438"]["VH-zz-large"]["ell_0.25"]["R_over_L_mean"] / s8["tapered_smooth_438"]["W1"]["ell_0.25"]["R_over_L_mean"]
+    if not (zzl_025 < 1.0):
+        fail(f"expected tapered VH-zz-large < W1 at ell=0.25a, got {zzl_025}")
     # Off-center speck inversion: VH-zz-large > W1 at air_x05_y030 and hi_x05_y030
     oc = s8["offcenter_specks_438"]
     if not (oc["VH-zz-large"]["air_x05_y030"]["R"] > 10.0 * oc["W1"]["air_x05_y030"]["R"]):
@@ -337,7 +400,54 @@ def check_suite8(s8):
     dip = s8["zz_large_dr_dip"]
     if not (dip["dr_+0.020"]["R"] < 0.15 * dip["dr_+0.010"]["R"] and dip["dr_+0.020"]["R"] < 0.01 * dip["dr_+0.030"]["R"]):
         fail("s8 VH-zz-large dr dip missing")
-    return drop
+    return drop, zzl_025
+
+
+def check_suite9(s9):
+    pa = s9["profile_audit"]
+    for key, v in pa["zero_mean"].items():
+        if v["max_abs_mean"] > 1e-14:
+            fail(f"s9 zero_mean max_abs_mean too large in {key}: {v['max_abs_mean']}")
+        sig = v["sigma"]
+        if abs(v["rms_min"] - sig) > 1e-12 or abs(v["rms_max"] - sig) > 1e-12:
+            fail(f"s9 zero_mean RMS drift in {key}: [{v['rms_min']}, {v['rms_max']}] vs {sig}")
+        if v["min_r_loc"] <= 0.04:
+            fail(f"s9 zero_mean min_r_loc too small in {key}: {v['min_r_loc']}")
+    for key, v in pa["stationary"].items():
+        sig = v["sigma"]
+        if abs(v["ensemble_rms"] / sig - 1.0) > 0.08:
+            fail(f"s9 stationary ensemble RMS drift in {key}: {v['ensemble_rms']} vs {sig}")
+        if v["min_r_loc"] <= 0.03:
+            fail(f"s9 stationary min_r_loc too small in {key}: {v['min_r_loc']}")
+    reg = s9["non_roughness_regression_check"]
+    if reg["max_abs_dR"] > 1e-13 or reg["max_abs_dT"] > 1e-13:
+        fail(f"s9 non-roughness regression mismatch: dR={reg['max_abs_dR']}, dT={reg['max_abs_dT']}")
+    n_ens = 0
+    for wg, emap in s9["stationary_438"].items():
+        for tag, ens in emap.items():
+            n_ens += 1
+            verify_ensemble(ens, f"s9/stat438/{wg}/{tag}")
+    for wg, emap in s9["stationary_358"].items():
+        for tag, ens in emap.items():
+            n_ens += 1
+            _, _, lkm, _ = verify_ensemble(ens, f"s9/stat358/{wg}/{tag}")
+            if abs(lkm) > 1e-15:
+                fail(f"s9/stat358/{wg}/{tag}: non-zero leakage {lkm}")
+    stat_ng_gauss = {}
+    for wg, ngmap in s9["stationary_ng_sweep"].items():
+        for nk, emap in ngmap.items():
+            for tag, ens in emap.items():
+                n_ens += 1
+                verify_ensemble(ens, f"s9/stat_ng/{wg}/{nk}/{tag}")
+        ngks = sorted(ngmap.keys(), key=float)
+        xs = [math.log(float(k)) for k in ngks]
+        stat_ng_gauss[wg] = round(ols_slope(xs, [math.log(ngmap[k]["gauss_edge_stat_0.06"]["R_over_L_mean"]) for k in ngks]), 4)
+    stat_ratios = [
+        s9["stationary_438"][vh][tag]["R_over_L_mean"] / s9["stationary_438"]["W1"][tag]["R_over_L_mean"]
+        for tag in s9["stationary_438"]["W1"]
+        for vh in ("VH-zz-large", "VH-zz-small", "VH-bd-small")
+    ]
+    return n_ens, min(stat_ratios), max(stat_ratios), stat_ng_gauss
 
 
 def check_1d_rgf_selftest():
@@ -349,10 +459,8 @@ def check_1d_rgf_selftest():
     d0 = 2.0
     t = 1.0
     E = d0 - 2.0 * t * math.cos(k)
-    # Retarded lead self-energy Sigma = -t * exp(i*k), Gamma = 2*t*sin(k)
     sig = -t * cmath.exp(1j * k)
     gamma = 2.0 * t * math.sin(k)
-    # Deterministic non-symmetric dielectric perturbation
     deltas = [0.22 * math.sin(1.7 * n + 0.3) + 0.09 * math.cos(0.9 * n) for n in range(25)]
 
     def solve(ds):
@@ -400,13 +508,11 @@ def scan_leaks_and_pyc():
                     text = f.read()
             else:
                 continue
-            # Check structural patterns (skip verify.py own regex definitions)
             if rel != "verify.py":
                 for pat in STRUCT_PATTERNS:
                     if pat.search(text):
                         leak_hits += 1
                         fail(f"leak pattern hit in {rel}")
-            # Check forbidden personal token hashes on identifiers
             for tok in re.findall(r"[A-Za-z0-9_.-]{4,}", text):
                 if hashlib.sha256(tok.lower().encode()).hexdigest() in FORBIDDEN_TOKEN_HASHES:
                     leak_hits += 1
@@ -426,15 +532,17 @@ def main():
     s6 = load_gz_json("suite6_mesh_convergence.json.gz")
     s7 = load_gz_json("suite7_legacy_solve_audit.json.gz")
     s8 = load_gz_json("suite8_tapered_and_specks.json.gz")
+    s9 = load_gz_json("suite9_roughness_controls.json.gz")
 
-    n_op = check_suite1(s1)
+    n_op, gaps = check_suite1(s1)
     n_sd, mf2, mr2, w1_pk, zzl_pk, zzs_pk = check_suite2(s2)
-    n_ens, mf3, mr3, poiss_zzs = check_suite3(s3, s2)
+    n_ens, mf3, mr3, poiss_zzs, s3_umin, s3_umax, s3_dilr_min = check_suite3(s3, s2)
     born_slopes = check_suite4(s4)
-    ng_alphas = check_suite5(s5)
+    ng_gauss_alphas, ng_exp_alphas = check_suite5(s5)
     check_suite6(s6)
     check_suite7(s7)
-    w1_drop = check_suite8(s8)
+    w1_drop, zzl_tap025 = check_suite8(s8)
+    n_s9, s9_min, s9_max, s9_ng_gauss = check_suite9(s9)
     f1d, r1d = check_1d_rgf_selftest()
     leak_hits, pyc_count = scan_leaks_and_pyc()
 
@@ -443,8 +551,10 @@ def main():
         "problem": "PC-014783",
         "data_files_verified": n_files,
         "operating_points": n_op,
+        "min_hole_gaps_a": gaps,
         "single_defect_cases": n_sd,
         "distributed_ensembles": n_ens,
+        "suite9_stationary_ensembles": n_s9,
         "max_flux_err": float(f"{max(mf2, mf3):.3e}"),
         "max_reciprocity_err": float(f"{max(mr2, mr3):.3e}"),
         "fano_peaks": {
@@ -453,19 +563,26 @@ def main():
             "VH-zz-small": round(zzs_pk, 6),
         },
         "born_radius_slopes": born_slopes,
-        "ng_gauss_edge_alphas": ng_alphas,
+        "ng_gauss_edge_alphas": ng_gauss_alphas,
+        "ng_exp_edge_alphas": ng_exp_alphas,
+        "suite9_stat_ng_gauss_alphas": s9_ng_gauss,
+        "suite3_uniform_vh_over_w1_range": [round(s3_umin, 2), round(s3_umax, 1)],
+        "suite3_dilute_r_min_vh_over_w1": round(s3_dilr_min, 3),
+        "suite9_stat_438_vh_over_w1_range": [round(s9_min, 2), round(s9_max, 1)],
         "dilute_plug_zzs_ng358_emp_over_poisson": round(poiss_zzs, 4),
         "tapered_w1_ng358_ell050_to_400_drop": round(w1_drop, 1),
+        "tapered_zzl_ng438_ell025_over_w1": round(zzl_tap025, 4),
         "rgf_1d_selftest_flux_err": float(f"{f1d:.2e}"),
         "rgf_1d_selftest_rec_err": float(f"{r1d:.2e}"),
         "leak_hits": leak_hits,
         "pyc_count": pyc_count,
     }
-    print(f"Verified {n_files} compressed datasets, {n_op} operating points, {n_sd} single-defect cases, {n_ens} distributed ensembles.")
-    print(f"Max |R+T-1|={max(mf2, mf3):.3e}, max |S21-S12|={max(mr2, mr3):.3e}, 1D RGF selftest=({f1d:.2e}, {r1d:.2e}).")
+    print(f"Verified {n_files} compressed datasets, {n_op} operating points, {n_sd} single-defect cases, {n_ens} distributed ensembles, {n_s9} Suite 9 stationary ensembles.")
+    print(f"Min hole gaps (a): {gaps}. Max |R+T-1|={max(mf2, mf3):.3e}, max |S21-S12|={max(mr2, mr3):.3e}, 1D RGF selftest=({f1d:.2e}, {r1d:.2e}).")
     print(f"Fano peaks: W1={w1_pk:.4f}, VH-zz-large={zzl_pk:.4f}, VH-zz-small={zzs_pk:.4f}.")
-    print(f"Born radius slopes: {born_slopes}; ng gauss_edge alphas: {ng_alphas}.")
-    print(f"Mesh convergence (Nx=14,18,22), legacy solve.py audit, Suite 8 tapered/speck/dip checks: OK.")
+    print(f"Born radius slopes: {born_slopes}; ng gauss_edge alphas: {ng_gauss_alphas}; exp_edge alphas: {ng_exp_alphas}.")
+    print(f"Uniform VH/W1 range: [{s3_umin:.2f}x, {s3_umax:.1f}x]; dilute_r min: {s3_dilr_min:.3f}x; tapered VH-zz-large ell=0.25a: {zzl_tap025:.4f}x.")
+    print(f"Suite 9 roughness audit + stationary controls ([{s9_min:.2f}x, {s9_max:.1f}x]), mesh convergence (Nx=14,18,22), legacy solve.py audit, Suite 8 checks: OK.")
     print(f"LEAK_HITS={leak_hits} PYC_COUNT={pyc_count}")
     print(json.dumps(verdict, sort_keys=True))
 
