@@ -361,6 +361,126 @@ def bloch_k_and_ng(D_diag, D_off, T, freq, Ly, dy, df=1e-4, c_thresh=0.72):
     return k0, ng, c0, n_int
 
 
+def bloch_modes_basis(D_diag, D_off, T, freq, Ly, dy, Sigma_L, Sigma_R, mL, mR,
+                      c_thresh=0.72, y_center=None):
+    """
+    Construct the flux-normalized Bloch-mode transformation matrices U_Lp, U_Lm,
+    U_Rp, U_Rm mapping the physical right-moving (+) and left-moving (-) Bloch
+    eigenmodes onto the Gamma_L / Gamma_R eigenvector subspaces:
+        S_LL^Bloch = U_Lm^H S_LL^(Gamma) U_Lp
+        S_RL^Bloch = U_Rp^H S_RL^(Gamma) U_Lp
+    Uses exact group-velocity flux sign (2 Im[phi^H V_R lam phi]) so forward
+    and backward-wave (negative phase velocity, positive group velocity) modes
+    are classified correctly.
+    """
+    Ny = D_diag.shape[1]
+    E_real = (2.0 * np.pi * freq) ** 2
+    E0, V_R, V_L, _, _ = schur_cell_with_self(D_diag, D_off, T, E_real)
+    M1 = np.zeros((2 * Ny, 2 * Ny), dtype=np.complex128)
+    M2 = np.zeros((2 * Ny, 2 * Ny), dtype=np.complex128)
+    M1[:Ny, Ny:] = np.eye(Ny)
+    M1[Ny:, :Ny] = -V_L
+    M1[Ny:, Ny:] = -E0
+    M2[:Ny, :Ny] = np.eye(Ny)
+    M2[Ny:, Ny:] = V_R
+    w, v = la.eig(M1, M2)
+
+    wL, chiL = mL
+    wR, chiR = mR
+    PL = np.sqrt(wL)[:, None] * chiL.conj().T
+    PR = np.sqrt(wR)[:, None] * chiR.conj().T
+
+    yc = Ly / 2.0 if y_center is None else y_center
+    y_coords = (np.arange(Ny) + 1.0) * dy
+    cmask = np.abs(y_coords - yc) < 1.5
+    e0_norm = max(1.0, float(la.norm(E0)))
+
+    plus_modes, minus_modes = [], []
+    for idx in range(len(w)):
+        lam = w[idx]
+        if not np.isfinite(lam) or abs(abs(lam) - 1.0) > 1e-3:
+            continue
+        phi = v[:Ny, idx]
+        nrm = la.norm(phi)
+        if nrm == 0.0:
+            continue
+        phi = phi / nrm
+        res = float(la.norm((E0 + lam * V_R + (1.0 / lam) * V_L) @ phi))
+        if res > 1e-5 * e0_norm:
+            continue
+        v_flux = 2.0 * float(np.imag(np.vdot(phi, (V_R @ phi) * lam)))
+        if abs(v_flux) < 1e-8:
+            continue
+        phi_n = phi / np.sqrt(abs(v_flux))
+        # Deterministic gauge: largest-magnitude entry is real positive
+        imax = int(np.argmax(np.abs(phi_n)))
+        if abs(phi_n[imax]) > 0.0:
+            phi_n = phi_n * np.exp(-1j * np.angle(phi_n[imax]))
+        c_core = float((np.abs(phi) ** 2)[cmask].sum())
+        k_pi = float(np.angle(lam) / np.pi)
+        rec = (k_pi, v_flux, lam, phi_n, c_core, res)
+        (plus_modes if v_flux > 0.0 else minus_modes).append(rec)
+
+    n_open = len(wL)
+    if len(plus_modes) != n_open or len(minus_modes) != n_open or len(wR) != n_open:
+        raise RuntimeError(
+            f"Bloch mode count mismatch at f={freq}: n_open=({n_open},{len(wR)}), "
+            f"n_plus={len(plus_modes)}, n_minus={len(minus_modes)}"
+        )
+
+    # Sort right-moving modes deterministically by |k_x| descending
+    plus_modes.sort(key=lambda r: (abs(r[0]), r[0], r[4]), reverse=True)
+    # Pair each right-moving mode with its time-reversed partner lam_m = conj(lam_p)
+    paired_minus = []
+    used = set()
+    for rp in plus_modes:
+        lam_t = np.conj(rp[2])
+        best_j = min((j for j in range(n_open) if j not in used),
+                     key=lambda j: abs(minus_modes[j][2] - lam_t))
+        used.add(best_j)
+        paired_minus.append(minus_modes[best_j])
+    minus_modes = paired_minus
+
+    Phi_p = np.column_stack([r[3] for r in plus_modes])
+    Phi_m = np.column_stack([r[3] for r in minus_modes])
+    U_Lp = PL @ Phi_p
+    U_Lm = PL @ Phi_m
+    U_Rp = PR @ Phi_p
+    U_Rm = PR @ Phi_m
+
+    eye_n = np.eye(n_open, dtype=np.complex128)
+    u_err = max(
+        float(la.norm(U_Lp.conj().T @ U_Lp - eye_n)),
+        float(la.norm(U_Lm.conj().T @ U_Lm - eye_n)),
+        float(la.norm(U_Rp.conj().T @ U_Rp - eye_n)),
+        float(la.norm(U_Rm.conj().T @ U_Rm - eye_n)),
+    )
+    if u_err > 1e-4:
+        raise RuntimeError(f"Bloch basis non-unitary at f={freq}: max||U^H U - I||={u_err:.3e}")
+
+    cands_p = [i for i, r in enumerate(plus_modes) if r[4] > c_thresh]
+    if not cands_p:
+        raise ValueError(
+            f"No center-localized Bloch mode found at f={freq}; "
+            f"c_core={[round(r[4], 4) for r in plus_modes]}"
+        )
+    # Primary sub-light-line interface mode has the largest |k_x| among core-localized modes
+    i_guid = max(cands_p, key=lambda i: abs(plus_modes[i][0]))
+    info = dict(
+        n_open=n_open,
+        i_guid=i_guid,
+        k_signed_pi=float(plus_modes[i_guid][0]),
+        k_abs_pi=float(abs(plus_modes[i_guid][0])),
+        c_bloch_guid=float(plus_modes[i_guid][4]),
+        modes_k_signed_pi=[float(r[0]) for r in plus_modes],
+        modes_c_core=[float(r[4]) for r in plus_modes],
+        modes_v_flux=[float(r[1]) for r in plus_modes],
+        u_unitarity_err=u_err,
+        max_bloch_res=max(r[5] for r in plus_modes + minus_modes),
+    )
+    return U_Lp, U_Lm, U_Rp, U_Rm, plus_modes, minus_modes, i_guid, info
+
+
 def rgf_smatrix(D_diag_list, D_off_list, T_list, E, Sigma_L, Sigma_R, mode_L, mode_R):
     M1, Ny = D_diag_list.shape
     wL, chiL = mode_L
@@ -394,3 +514,22 @@ def rgf_smatrix(D_diag_list, D_off_list, T_list, E, Sigma_L, Sigma_R, mode_L, mo
     S_LL = -np.eye(len(wL), dtype=np.complex128) + 1j * (sqL[:, None] * S00 * sqL[None, :])
     S_RL = 1j * (sqR[:, None] * (chiR.T @ W) * sqL[None, :])
     return S_LL, S_RL
+
+
+def rgf_smatrix_bloch(D_diag_list, D_off_list, T_list, E, Sigma_L, Sigma_R,
+                      mode_L, mode_R, U_Lp, U_Lm, U_Rp, U_Rm, reverse=False):
+    """
+    Compute the scattering matrix resolved directly in the flux-normalized Bloch-mode basis.
+    For reverse=False (left->right): returns (S_LL^B, S_RL^B).
+    For reverse=True  (right->left, passing reversed slices and swapped leads):
+        returns (S_RR^B, S_LR^B), satisfying S_LR^B = (S_RL^B)^T by reciprocity.
+    """
+    if not reverse:
+        S_LL, S_RL = rgf_smatrix(D_diag_list, D_off_list, T_list, E, Sigma_L, Sigma_R, mode_L, mode_R)
+        return U_Lm.conj().T @ S_LL @ U_Lp, U_Rp.conj().T @ S_RL @ U_Lp
+    S_RR, S_LR = rgf_smatrix(
+        D_diag_list[::-1], D_off_list[::-1],
+        np.vstack([T_list[:1], T_list[1:][::-1]]),
+        E, Sigma_R, Sigma_L, mode_R, mode_L,
+    )
+    return U_Rp.conj().T @ S_RR @ U_Rm, U_Lm.conj().T @ S_LR @ U_Rm

@@ -25,7 +25,8 @@ from maxwell2d import (
     EPS_SI, EPS_AIR, SQRT3,
     make_w1_holes, make_vpc_zigzag, make_vpc_bearded,
     build_eta_edges_te, unit_cell_blocks, lead_self_energies,
-    select_center_mode, bloch_k_and_ng, rgf_smatrix,
+    select_center_mode, bloch_k_and_ng, bloch_modes_basis,
+    rgf_smatrix, rgf_smatrix_bloch,
 )
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -85,20 +86,35 @@ def stable_seed(*parts):
     return int.from_bytes(h[:8], "little") % (2 ** 32 - 1)
 
 
-def prepare_lead(wg_name, freq, Nx=NX_MAIN):
-    Ly, holes = build_wg(wg_name)
+def prepare_lead(wg_name, freq, Nx=NX_MAIN, shift_x=0.0, shift_y=0.0):
+    Ly, base_holes = build_wg(wg_name)
+    if shift_x != 0.0 or shift_y != 0.0:
+        holes = [((x + shift_x) % 1.0, y + shift_y, r) for (x, y, r) in base_holes]
+    else:
+        holes = base_holes
     Ny = int(round(Ly / (1.0 / Nx))) - 1
     ex, ey, dx, dy = build_eta_edges_te(Nx, Ny, 1.0, Ly, holes)
     Dd, Do, T = unit_cell_blocks(ex, ey, dx, dy)
     E, SigL, SigR, mL, mR = lead_self_energies(Dd, Do, T, freq, eta_imag=1e-11)
-    iL, iR, cL, wL = select_center_mode(mL, mR, Ny, Ly, dy)
+    U_Lp, U_Lm, U_Rp, U_Rm, plus_modes, minus_modes, i_guid, b_info = bloch_modes_basis(
+        Dd, Do, T, freq, Ly, dy, SigL, SigR, mL, mR, y_center=Ly / 2.0 + shift_y
+    )
+    try:
+        iL, iR, cL, wL = select_center_mode(mL, mR, Ny, Ly, dy)
+    except ValueError:
+        # Mixed Gamma eigenvectors can split a guided mode across multiple vectors when n_open > 1.
+        iL, iR, cL, wL = None, None, b_info["c_bloch_guid"], None
     k, ng, c_b, n_int = bloch_k_and_ng(Dd, Do, T, freq, Ly, dy)
     return dict(
         wg=wg_name, freq=freq, Nx=Nx, Ny=Ny, Ly=Ly, dx=dx, dy=dy,
+        shift_x=shift_x, shift_y=shift_y,
         holes=holes, Dd=Dd, Do=Do, T=T,
         E=E, SigL=SigL, SigR=SigR, mL=mL, mR=mR,
         iL=iL, iR=iR, cL=cL, wL=wL, k_pi=k, ng=ng, c_bloch=c_b, n_int=n_int,
         n_open=len(mL[0]),
+        U_Lp=U_Lp, U_Lm=U_Lm, U_Rp=U_Rp, U_Rm=U_Rm,
+        i_guid=i_guid, plus_modes=plus_modes, minus_modes=minus_modes,
+        bloch_info=b_info,
     )
 
 
@@ -114,6 +130,49 @@ def find_target_holes(Ly, holes, is_w1):
     return {"nearest": ih1, "second_sublattice": ih2}
 
 
+def run_clean_matrix(lead):
+    """Evaluate full mode-resolved Bloch S-matrix (R_mn, T_mn) for a 3-cell defect-free guide."""
+    Nx, Ny, Ly, dx, dy = lead["Nx"], lead["Ny"], lead["Ly"], lead["dx"], lead["dy"]
+    clean_ah, _ = make_single_hole_list(lead["holes"], 0, 0.0, 0.0, 0.0, False)
+    ex3, ey3, _, _ = build_eta_edges_te(3 * Nx, Ny, 3.0, Ly, clean_ah)
+    D3, Do3, T3 = unit_cell_blocks(ex3, ey3, dx, dy)
+    Ddl = np.vstack([D3, D3[:1]])
+    Dol = np.vstack([Do3, Do3[:1]])
+    Tl = np.vstack([T3, T3[:1]])
+    S_LL, S_RL = rgf_smatrix_bloch(
+        Ddl, Dol, Tl, lead["E"], lead["SigL"], lead["SigR"], lead["mL"], lead["mR"],
+        lead["U_Lp"], lead["U_Lm"], lead["U_Rp"], lead["U_Rm"], reverse=False,
+    )
+    _, S_LR = rgf_smatrix_bloch(
+        Ddl, Dol, Tl, lead["E"], lead["SigL"], lead["SigR"], lead["mL"], lead["mR"],
+        lead["U_Lp"], lead["U_Lm"], lead["U_Rp"], lead["U_Rm"], reverse=True,
+    )
+    R_mn = np.abs(S_LL) ** 2
+    T_mn = np.abs(S_RL) ** 2
+    ig = lead["i_guid"]
+    R_g = float(R_mn[ig, ig])
+    T_g = float(T_mn[ig, ig])
+    R_tot = float(np.sum(R_mn[:, ig]))
+    T_tot = float(np.sum(T_mn[:, ig]))
+    n_op = lead["n_open"]
+    max_offdiag_T = float(np.max(T_mn - np.diag(np.diag(T_mn)))) if n_op > 1 else 0.0
+    min_diag_T = float(np.min(np.diag(T_mn)))
+    max_R_all = float(np.max(R_mn))
+    max_flux_all = float(np.max(np.abs(np.sum(R_mn, axis=0) + np.sum(T_mn, axis=0) - 1.0)))
+    return dict(
+        R=R_g, T=T_g, leak=float(R_tot + T_tot - R_g - T_g),
+        flux_err=float(R_tot + T_tot - 1.0),
+        reciprocity_err=float(abs(S_RL[ig, ig] - S_LR[ig, ig])),
+        reciprocity_err_full=float(np.max(np.abs(S_RL.T - S_LR))),
+        R_mn=[[float(x) for x in row] for row in R_mn],
+        T_mn=[[float(x) for x in row] for row in T_mn],
+        max_offdiag_T=max_offdiag_T,
+        min_diag_T=min_diag_T,
+        max_R_all=max_R_all,
+        max_flux_all_modes=max_flux_all,
+    )
+
+
 def run_single_defect(lead, ah, hole_eps=None, check_reciprocity=False):
     Nx, Ny, Ly, dx, dy = lead["Nx"], lead["Ny"], lead["Ly"], lead["dx"], lead["dy"]
     L = 3
@@ -122,17 +181,30 @@ def run_single_defect(lead, ah, hole_eps=None, check_reciprocity=False):
     Ddl = np.vstack([D3, D3[:1]])
     Dol = np.vstack([Do3, Do3[:1]])
     Tl = np.vstack([T3, T3[:1]])
-    S_LL, S_RL = rgf_smatrix(Ddl, Dol, Tl, lead["E"], lead["SigL"], lead["SigR"], lead["mL"], lead["mR"])
-    iL, iR = lead["iL"], lead["iR"]
-    R = float(abs(S_LL[iL, iL]) ** 2)
-    Tr = float(abs(S_RL[iR, iL]) ** 2)
-    R_tot = float(np.sum(np.abs(S_LL[:, iL]) ** 2))
-    T_tot = float(np.sum(np.abs(S_RL[:, iL]) ** 2))
-    out = dict(R=R, T=Tr, leak=float(R_tot + T_tot - R - Tr), flux_err=float(R_tot + T_tot - 1.0))
+    S_LL, S_RL = rgf_smatrix_bloch(
+        Ddl, Dol, Tl, lead["E"], lead["SigL"], lead["SigR"], lead["mL"], lead["mR"],
+        lead["U_Lp"], lead["U_Lm"], lead["U_Rp"], lead["U_Rm"], reverse=False,
+    )
+    ig = lead["i_guid"]
+    R_col = np.abs(S_LL[:, ig]) ** 2
+    T_col = np.abs(S_RL[:, ig]) ** 2
+    R = float(R_col[ig])
+    Tr = float(T_col[ig])
+    R_tot = float(np.sum(R_col))
+    T_tot = float(np.sum(T_col))
+    out = dict(
+        R=R, T=Tr, leak=float(R_tot + T_tot - R - Tr),
+        flux_err=float(R_tot + T_tot - 1.0),
+        R_modes=[float(x) for x in R_col],
+        T_modes=[float(x) for x in T_col],
+    )
     if check_reciprocity:
-        S_RR, S_LR = rgf_smatrix(Ddl[::-1], Dol[::-1], np.vstack([Tl[:1], Tl[1:][::-1]]),
-                                 lead["E"], lead["SigR"], lead["SigL"], lead["mR"], lead["mL"])
-        out["reciprocity_err"] = float(abs(S_RL[iR, iL] - S_LR[iL, iR]))
+        _, S_LR = rgf_smatrix_bloch(
+            Ddl, Dol, Tl, lead["E"], lead["SigL"], lead["SigR"], lead["mL"], lead["mR"],
+            lead["U_Lp"], lead["U_Lm"], lead["U_Rp"], lead["U_Rm"], reverse=True,
+        )
+        out["reciprocity_err"] = float(abs(S_RL[ig, ig] - S_LR[ig, ig]))
+        out["reciprocity_err_full"] = float(np.max(np.abs(S_RL.T - S_LR)))
     return out
 
 
@@ -240,30 +312,27 @@ def _worker(args):
     Ddl, Dol, Tl, n_plug = build_core_disordered(
         _G["holes"], _G["Ly"], L, _G["Nx"], _G["Ny"], kind, param, rng
     )
-    S_LL, S_RL = rgf_smatrix(Ddl, Dol, Tl, _G["E"], _G["SigL"], _G["SigR"], _G["mL"], _G["mR"])
-    iL, iR = _G["iL"], _G["iR"]
-    Ri = float(abs(S_LL[iL, iL]) ** 2)
-    Ti = float(abs(S_RL[iR, iL]) ** 2)
-    R_tot = float(np.sum(np.abs(S_LL[:, iL]) ** 2))
-    T_tot = float(np.sum(np.abs(S_RL[:, iL]) ** 2))
+    S_LL, S_RL = rgf_smatrix_bloch(
+        Ddl, Dol, Tl, _G["E"], _G["SigL"], _G["SigR"], _G["mL"], _G["mR"],
+        _G["U_Lp"], _G["U_Lm"], _G["U_Rp"], _G["U_Rm"], reverse=False,
+    )
+    ig = _G["i_guid"]
+    Ri = float(abs(S_LL[ig, ig]) ** 2)
+    Ti = float(abs(S_RL[ig, ig]) ** 2)
+    R_tot = float(np.sum(np.abs(S_LL[:, ig]) ** 2))
+    T_tot = float(np.sum(np.abs(S_RL[:, ig]) ** 2))
     rec_err = None
     if j == 0:
-        S_RR, S_LR = rgf_smatrix(Ddl[::-1], Dol[::-1], np.vstack([Tl[:1], Tl[1:][::-1]]),
-                                 _G["E"], _G["SigR"], _G["SigL"], _G["mR"], _G["mL"])
-        rec_err = float(abs(S_RL[iR, iL] - S_LR[iL, iR]))
+        _, S_LR = rgf_smatrix_bloch(
+            Ddl, Dol, Tl, _G["E"], _G["SigL"], _G["SigR"], _G["mL"], _G["mR"],
+            _G["U_Lp"], _G["U_Lm"], _G["U_Rp"], _G["U_Rm"], reverse=True,
+        )
+        rec_err = float(abs(S_RL[ig, ig] - S_LR[ig, ig]))
     return dict(j=j, R=Ri, T=Ti, leak=float(R_tot + T_tot - Ri - Ti),
                 flux_err=float(R_tot + T_tot - 1.0), n_plug=n_plug, rec_err=rec_err)
 
 
 def run_ensemble(pool, lead, ng_key, tag, kind, param, L, n_rep):
-    _G.clear()
-    _G.update(
-        wg=lead["wg"], ng_key=ng_key, holes=lead["holes"], Ly=lead["Ly"],
-        Nx=lead["Nx"], Ny=lead["Ny"], E=lead["E"], SigL=lead["SigL"], SigR=lead["SigR"],
-        mL=lead["mL"], mR=lead["mR"], iL=lead["iL"], iR=lead["iR"],
-    )
-    # Note: fork shares _G updated BEFORE pool.map? Wait: fork inherits at pool creation!
-    # So pass lead via worker pool OR spawn fresh fork pool per lead! (overhead <0.05s)
     raise RuntimeError("Use run_lead_ensembles")
 
 
@@ -274,6 +343,8 @@ def run_lead_ensembles(lead, ng_key, tasks):
         wg=lead["wg"], ng_key=ng_key, holes=lead["holes"], Ly=lead["Ly"],
         Nx=lead["Nx"], Ny=lead["Ny"], E=lead["E"], SigL=lead["SigL"], SigR=lead["SigR"],
         mL=lead["mL"], mR=lead["mR"], iL=lead["iL"], iR=lead["iR"],
+        U_Lp=lead["U_Lp"], U_Lm=lead["U_Lm"], U_Rp=lead["U_Rp"], U_Rm=lead["U_Rm"],
+        i_guid=lead["i_guid"],
     )
     results = {}
     n_workers = int(os.environ.get("PC_NWORKERS", "8"))
@@ -340,19 +411,35 @@ def main():
         for ng_key, freq in fmap.items():
             ld = prepare_lead(wg, freq, NX_MAIN)
             leads[wg][ng_key] = ld
-            clean_ah, _ = make_single_hole_list(ld["holes"], 0, 0.0, 0.0, 0.0, False)
-            clean_check = run_single_defect(ld, clean_ah, check_reciprocity=True)
+            clean_check = run_clean_matrix(ld)
+            binfo = ld["bloch_info"]
             operating_points[wg][ng_key] = dict(
-                freq=freq, k_pi=ld["k_pi"], ng=ld["ng"], c_bloch=ld["c_bloch"],
-                c_lead=ld["cL"], n_int=ld["n_int"], n_open=ld["n_open"],
+                freq=freq, k_pi=ld["k_pi"], k_signed_pi=binfo["k_signed_pi"],
+                ng=ld["ng"], c_bloch=ld["c_bloch"],
+                c_lead=ld["cL"], c_bloch_guid=binfo["c_bloch_guid"],
+                n_int=ld["n_int"], n_open=ld["n_open"], i_guid=binfo["i_guid"],
                 below_light_line=bool(freq < ld["k_pi"] / 2.0),
                 Ly=ld["Ly"], Ny=ld["Ny"], Nx=ld["Nx"], n_holes_per_cell=len(ld["holes"]),
                 core_holes_per_cell=sum(1 for h in ld["holes"] if abs(h[1] - ld["Ly"] / 2.0) <= CORE_HALF_Y),
+                basis="bloch",
+                bloch_modes_k_signed_pi=binfo["modes_k_signed_pi"],
+                bloch_modes_c_core=binfo["modes_c_core"],
+                bloch_u_err=binfo["u_unitarity_err"],
+                bloch_max_res=binfo["max_bloch_res"],
                 clean_R=clean_check["R"], clean_T=clean_check["T"],
-                clean_flux_err=clean_check["flux_err"], clean_reciprocity_err=clean_check["reciprocity_err"],
+                clean_flux_err=clean_check["flux_err"],
+                clean_reciprocity_err=clean_check["reciprocity_err"],
+                clean_reciprocity_err_full=clean_check["reciprocity_err_full"],
+                clean_max_offdiag_T=clean_check["max_offdiag_T"],
+                clean_min_diag_T=clean_check["min_diag_T"],
+                clean_max_R_all=clean_check["max_R_all"],
+                clean_max_flux_all_modes=clean_check["max_flux_all_modes"],
+                clean_R_mn=clean_check["R_mn"],
+                clean_T_mn=clean_check["T_mn"],
             )
-            print(f"  {wg:11s} ng={ng_key:4s} f={freq:.6f} k={ld['k_pi']:.4f}π ng_act={ld['ng']:.4f} "
-                  f"c={ld['cL']:.3f} n_int={ld['n_int']} n_open={ld['n_open']} clean_R={clean_check['R']:.2e}",
+            print(f"  {wg:11s} ng={ng_key:4s} f={freq:.6f} k+={binfo['k_signed_pi']:+.4f}π ng_act={ld['ng']:.4f} "
+                  f"c={binfo['c_bloch_guid']:.3f} n_int={ld['n_int']} n_open={ld['n_open']} "
+                  f"uErr={binfo['u_unitarity_err']:.1e} cleanT={clean_check['T']:.10f} cleanR={clean_check['R']:.2e}",
                   flush=True)
 
     with open(os.path.join(DATA_DIR, "suite1_operating_points.json"), "w") as f:
@@ -421,7 +508,14 @@ def main():
             ih = find_target_holes(ld_f["Ly"], ld_f["holes"], wg == "W1")["nearest"]
             ah_p, _ = make_single_hole_list(ld_f["holes"], ih, plug=True)
             res = run_single_defect(ld_f, ah_p)
-            pts.append(dict(freq=float(f), ng=ld_f["ng"], k_pi=ld_f["k_pi"], R=res["R"], leak=res["leak"]))
+            cl = run_clean_matrix(ld_f)
+            pts.append(dict(
+                freq=float(f), ng=ld_f["ng"], k_pi=ld_f["k_pi"],
+                k_signed_pi=ld_f["bloch_info"]["k_signed_pi"],
+                n_open=ld_f["n_open"], clean_T=cl["T"],
+                u_err=ld_f["bloch_info"]["u_unitarity_err"],
+                R=res["R"], T=res["T"], leak=res["leak"], flux_err=res["flux_err"],
+            ))
         suite2["plug_spectrum"][wg] = pts
         rmax = max(pts, key=lambda p: p["R"])
         print(f"  [Plug spectrum] {wg:11s}: max R={rmax['R']:.4f} @ f={rmax['freq']:.4f} (ng={rmax['ng']:.2f})", flush=True)
@@ -542,8 +636,12 @@ def main():
             ]:
                 ah, _ = make_single_hole_list(ld_m["holes"], ih, dxh, dyh, drh, plug)
                 sd[lbl] = run_single_defect(ld_m, ah)
+            cl_m = run_clean_matrix(ld_m)
             suite6["single_defects"][wg][str(Nx)] = dict(
-                k_pi=ld_m["k_pi"], ng=ld_m["ng"], c=ld_m["cL"], defects=sd
+                k_pi=ld_m["k_pi"], ng=ld_m["ng"], c=ld_m["bloch_info"]["c_bloch_guid"],
+                n_open=ld_m["n_open"], clean_T=cl_m["T"],
+                u_err=ld_m["bloch_info"]["u_unitarity_err"],
+                defects=sd,
             )
             print(f"  [Mesh SD] {wg:11s} Nx={Nx:2d}: k={ld_m['k_pi']:.4f}π ng={ld_m['ng']:.3f} "
                   f"dr+={sd['dr_+0.005']['R']:.3e} dx={sd['dx_0.005']['R']:.3e} plug={sd['plug']['R']:.4f}",

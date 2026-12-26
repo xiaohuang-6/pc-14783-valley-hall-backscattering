@@ -13,7 +13,7 @@ os.environ["MKL_NUM_THREADS"] = "1"
 import json, math, time, multiprocessing as mp
 import numpy as np
 
-from maxwell2d import EPS_SI, EPS_AIR, build_eta_edges_te, unit_cell_blocks, rgf_smatrix
+from maxwell2d import EPS_SI, EPS_AIR, build_eta_edges_te, unit_cell_blocks, rgf_smatrix_bloch
 from run_study import (
     SEED_BASE, NX_MAIN, CORE_HALF_Y, MATCHED_FREQS, DATA_DIR,
     prepare_lead, stable_seed, make_single_hole_list, run_single_defect, find_target_holes
@@ -56,30 +56,37 @@ def _worker_sm(args):
     Ddl, Dol, Tl, L_eff = build_tapered_smooth(
         _G["holes"], _G["Ly"], L, _G["Nx"], _G["Ny"], ell, sigma, rng, taper=taper
     )
-    S_LL, S_RL = rgf_smatrix(Ddl, Dol, Tl, _G["E"], _G["SigL"], _G["SigR"], _G["mL"], _G["mR"])
-    iL, iR = _G["iL"], _G["iR"]
-    Ri = float(abs(S_LL[iL, iL]) ** 2)
-    Ti = float(abs(S_RL[iR, iL]) ** 2)
-    Rt = float(np.sum(np.abs(S_LL[:, iL]) ** 2))
-    Tt = float(np.sum(np.abs(S_RL[:, iL]) ** 2))
+    S_LL, S_RL = rgf_smatrix_bloch(
+        Ddl, Dol, Tl, _G["E"], _G["SigL"], _G["SigR"], _G["mL"], _G["mR"],
+        _G["U_Lp"], _G["U_Lm"], _G["U_Rp"], _G["U_Rm"], reverse=False,
+    )
+    ig = _G["i_guid"]
+    Ri = float(abs(S_LL[ig, ig]) ** 2)
+    Ti = float(abs(S_RL[ig, ig]) ** 2)
+    Rt = float(np.sum(np.abs(S_LL[:, ig]) ** 2))
+    Tt = float(np.sum(np.abs(S_RL[:, ig]) ** 2))
     return dict(j=j, R=Ri, T=Ti, leak=float(Rt + Tt - Ri - Ti), flux_err=float(Rt + Tt - 1.0), L_eff=L_eff)
 
 def main():
     t0 = time.time()
     out = dict(tapered_smooth_438={}, tapered_smooth_358={}, offcenter_specks_438={}, zz_large_dr_dip={})
     ells = [0.25, 0.50, 1.00, 2.00, 4.00]
-    L, taper, n_rep, sigma = 40, 8, 16, 0.005
+    L, taper, sigma = 40, 8, 0.005
+    n_workers = int(os.environ.get("PC_NWORKERS", "8"))
 
-    print("=== Suite 8a: Tapered smooth_r (L=40, taper=8, n_rep=16) @ ng=4.38 ===", flush=True)
+    print("=== Suite 8a: Tapered smooth_r (L=40, taper=8; n=256 for W1/VH-zz-large ell=0.25,0.50) @ ng=4.38 ===", flush=True)
     for wg in ["W1", "VH-zz-large", "VH-zz-small", "VH-bd-small"]:
         ld = prepare_lead(wg, MATCHED_FREQS[wg]["4.38"], NX_MAIN)
         _G.clear()
         _G.update(wg=wg, ng_key="4.38", holes=ld["holes"], Ly=ld["Ly"], Nx=ld["Nx"], Ny=ld["Ny"],
-                  E=ld["E"], SigL=ld["SigL"], SigR=ld["SigR"], mL=ld["mL"], mR=ld["mR"], iL=ld["iL"], iR=ld["iR"])
+                  E=ld["E"], SigL=ld["SigL"], SigR=ld["SigR"], mL=ld["mL"], mR=ld["mR"],
+                  U_Lp=ld["U_Lp"], U_Lm=ld["U_Lm"], U_Rp=ld["U_Rp"], U_Rm=ld["U_Rm"], i_guid=ld["i_guid"])
         out["tapered_smooth_438"][wg] = {}
-        with mp.get_context("fork").Pool(8) as pool:
+        with mp.get_context("fork").Pool(n_workers) as pool:
             for ell in ells:
+                n_rep = 256 if (wg in ("W1", "VH-zz-large") and ell in (0.25, 0.50)) else 16
                 rows = pool.map(_worker_sm, [(j, ell, sigma, L, taper) for j in range(n_rep)])
+                rows.sort(key=lambda x: x["j"])
                 L_eff = rows[0]["L_eff"]
                 rm = float(np.mean([r["R"] / L_eff for r in rows]))
                 rsem = float(np.std([r["R"] / L_eff for r in rows], ddof=1) / math.sqrt(n_rep))
@@ -90,18 +97,21 @@ def main():
                     R_over_L_mean=rm, R_over_L_sem=rsem, inv_lB_mean=im, leak_over_L_mean=lkm,
                     max_abs_flux_err=float(max(abs(r["flux_err"]) for r in rows)), samples=rows,
                 )
-                print(f"  {wg:11s} ell={ell:4.2f}: R/L={rm:.3e}±{rsem:.1e}  inv_lB={im:.3e}  leak/L={lkm:.2e}", flush=True)
+                print(f"  {wg:11s} ell={ell:4.2f} (n={n_rep:3d}): R/L={rm:.3e}±{rsem:.1e}  inv_lB={im:.3e}  leak/L={lkm:.2e}", flush=True)
 
     print("\n=== Suite 8a2: Tapered smooth_r @ strictly single-mode ng=3.58 ===", flush=True)
+    n_rep = 16
     for wg in ["W1", "VH-zz-small", "VH-bd-small"]:
         ld = prepare_lead(wg, MATCHED_FREQS[wg]["3.58"], NX_MAIN)
         _G.clear()
         _G.update(wg=wg, ng_key="3.58", holes=ld["holes"], Ly=ld["Ly"], Nx=ld["Nx"], Ny=ld["Ny"],
-                  E=ld["E"], SigL=ld["SigL"], SigR=ld["SigR"], mL=ld["mL"], mR=ld["mR"], iL=ld["iL"], iR=ld["iR"])
+                  E=ld["E"], SigL=ld["SigL"], SigR=ld["SigR"], mL=ld["mL"], mR=ld["mR"],
+                  U_Lp=ld["U_Lp"], U_Lm=ld["U_Lm"], U_Rp=ld["U_Rp"], U_Rm=ld["U_Rm"], i_guid=ld["i_guid"])
         out["tapered_smooth_358"][wg] = {}
-        with mp.get_context("fork").Pool(8) as pool:
+        with mp.get_context("fork").Pool(n_workers) as pool:
             for ell in [0.50, 2.00, 4.00]:
                 rows = pool.map(_worker_sm, [(j, ell, sigma, L, taper) for j in range(n_rep)])
+                rows.sort(key=lambda x: x["j"])
                 L_eff = rows[0]["L_eff"]
                 rm = float(np.mean([r["R"] / L_eff for r in rows]))
                 im = float(np.mean([-math.log(max(1e-15, r["T"])) / L_eff for r in rows]))

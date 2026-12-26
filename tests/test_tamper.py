@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Negative tamper-detection tests for verify.py (pure stdlib, 13 cases)."""
+"""Negative tamper-detection tests for verify.py (pure stdlib, 15 cases)."""
 import gzip
 import hashlib
 import json
@@ -162,6 +162,18 @@ def main():
         mutate_gz(d, "suite1_operating_points.json.gz",
                   lambda j: j["waveguides"]["VH-zz-large"].__setitem__("r1", 0.17))
     test_case("13_hole_gap_geometry_tamper", m13, "gap mismatch")
+
+    # 14. Inject mixed-channel clean_T = 0.4505 (old broadening-basis bug) into VH-bd-small ng=4.38
+    def m14(d):
+        mutate_gz(d, "suite1_operating_points.json.gz",
+                  lambda j: j["operating_points"]["VH-bd-small"]["4.38"].__setitem__("clean_T", 0.4505))
+    test_case("14_bloch_clean_T_breach", m14, "clean_T")
+
+    # 15. Alter distributed grid-offset ensemble mean in Suite 10
+    def m15(d):
+        mutate_gz(d, "suite10_mesh_offset_audit.json.gz",
+                  lambda j: j["distributed_offset_438"]["N14_qdxdy"]["W1"]["radius_0.005"].__setitem__("inv_lB_mean", 9.87e-5))
+    test_case("15_suite10_offset_recomputation_mismatch", m15, "inv_lB_mean")
 
     n_pass = sum(cases)
     print(f"Tamper suite: {n_pass}/{len(cases)} detected.")
